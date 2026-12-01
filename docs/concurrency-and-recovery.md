@@ -182,8 +182,8 @@ Disposal follows a deterministic shutdown order:
 5. await scheduler termination;
 6. await in-flight request tasks;
 7. await recovery/fault lifecycle tasks;
-8. dispose every remaining model instance;
-9. mark every slot `Disposed`;
+8. detach every remaining model and mark every slot `Disposed` under the scheduler lock;
+9. dispose the detached models outside the scheduler lock;
 10. dispose scheduler synchronization resources.
 
 Synchronous model execution that ignores cancellation is still awaited. This prevents the runtime from disposing an `InferenceSession` while a native `Run()` call is still using it. All concurrent/repeated disposal calls await one shared shutdown task; they observe the same completion or error. Errors thrown by consumer shutdown-token callbacks are reported after cleanup rather than aborting it.

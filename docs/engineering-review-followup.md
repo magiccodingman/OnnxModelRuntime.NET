@@ -22,3 +22,9 @@ The bounded channel is not a hard limit on all producer-retained memory. Documen
 - Recovery attempt limits cannot interrupt a factory blocked inside native creation. Factories must cooperate with shutdown; an isolated worker process is needed when forced termination is a requirement.
 - Performance tuning still needs representative model/provider/sequence-length measurements. This change does not claim that a different thread/concurrency default or scheduler rewrite is faster.
 - Higher-level model-generation leases, tokenizer lifetime and artifact leases belong to the embedding/artifact packages; this runtime continues to own only its instances and accepted work.
+
+## Linked implementation review
+
+Embedding integration: [OnnxTextEmbeddings.NET PR #15](https://github.com/magiccodingman/OnnxTextEmbeddings.NET/pull/15). Companion infrastructure: https://github.com/magiccodingman/ModelArtifacts.NET/pull/3.
+
+The embedding PR contains the original audit PDF/evidence and an explicit pinned-package integration path. Release the corrected infrastructure packages before releasing the embedding package; no merge or package publication has been performed by this review.

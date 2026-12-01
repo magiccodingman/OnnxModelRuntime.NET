@@ -338,7 +338,7 @@ Merges to `release` use `.github/workflows/publish-nuget.yml`. Package-affecting
 - [`docs/architecture.md`](docs/architecture.md) — ownership boundaries and extension points.
 - [`docs/concurrency-and-recovery.md`](docs/concurrency-and-recovery.md) — queueing, load balancing, failure recovery, and OOM semantics.
 - [`docs/native-abi.md`](docs/native-abi.md) — Native AOT and C ABI v1.
-- [`docs/onnx-text-embeddings-migration.md`](docs/onnx-text-embeddings-migration.md) — intended future extraction path for OnnxTextEmbeddings.NET.
+- [`docs/onnx-text-embeddings-migration.md`](docs/onnx-text-embeddings-migration.md) — current integration and the responsibilities retained by OnnxTextEmbeddings.NET.
 
 ## License
 
