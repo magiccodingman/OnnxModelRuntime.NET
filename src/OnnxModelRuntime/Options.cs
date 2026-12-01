@@ -15,6 +15,8 @@ public sealed record ResolvedOnnxModelRuntimeOptions(
     int QueueCapacity)
 {
     public int TotalConcurrentRequests => ModelInstanceCount * ConcurrentRequestsPerModel;
+    public int MaximumRecoveryAttempts { get; init; }
+    public bool ClassifyRecoveryFailures { get; init; }
 }
 
 public sealed class OnnxModelRuntimeOptions
@@ -37,6 +39,19 @@ public sealed class OnnxModelRuntimeOptions
     /// <summary>Maximum number of requests held by the global bounded channel before producers asynchronously wait.</summary>
     public int QueueCapacity { get; set; } = OnnxModelRuntimeDefaults.QueueCapacity;
 
+    /// <summary>
+    /// Maximum replacement-creation attempts after an instance fails. Zero preserves unlimited retries.
+    /// Exhausting a positive limit permanently faults the slot; startup creation is not included.
+    /// </summary>
+    public int MaximumRecoveryAttempts { get; set; }
+
+    /// <summary>
+    /// Apply the configured failure classifier to replacement-creation failures. Fatal failures stop
+    /// recovery, and memory pressure delays the next attempt by at least one second. False preserves
+    /// the existing retry-all-creation-failures policy. A classifier failure terminates recovery safely.
+    /// </summary>
+    public bool ClassifyRecoveryFailures { get; set; }
+
     public ResolvedOnnxModelRuntimeOptions Resolve()
     {
         Validate();
@@ -48,7 +63,11 @@ public sealed class OnnxModelRuntimeOptions
             ? ConcurrentRequestsPerModel
             : Math.Clamp(threads / 2, 1, OnnxModelRuntimeDefaults.AutomaticConcurrentRequestsPerModelCap);
 
-        return new ResolvedOnnxModelRuntimeOptions(ModelInstanceCount, threads, concurrency, QueueCapacity);
+        return new ResolvedOnnxModelRuntimeOptions(ModelInstanceCount, threads, concurrency, QueueCapacity)
+        {
+            MaximumRecoveryAttempts = MaximumRecoveryAttempts,
+            ClassifyRecoveryFailures = ClassifyRecoveryFailures
+        };
     }
 
     private void Validate()
@@ -63,5 +82,7 @@ public sealed class OnnxModelRuntimeOptions
             throw new ArgumentOutOfRangeException(nameof(ConcurrentRequestsPerModel));
         if (QueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(QueueCapacity));
+        if (MaximumRecoveryAttempts < 0)
+            throw new ArgumentOutOfRangeException(nameof(MaximumRecoveryAttempts));
     }
 }

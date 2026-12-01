@@ -36,9 +36,20 @@ That design provides two boundaries:
 1. the channel limits requests waiting to be scheduled;
 2. each model instance limits active requests already executing against it.
 
-When the queue is full, a producer awaits `WriteAsync`. No extra unbounded overflow list is created.
+When the queue is full, a producer awaits `WriteAsync`. Waiting writers still retain their requests, and the scheduler may hold one additional request outside the channel while it waits for instance capacity. `QueueCapacity` is not a total retained-memory limit. A producer that starts many calls without awaiting admission/completion must apply its own concurrency or memory limit.
 
-Cancellation can stop a producer waiting to enter the channel. Once the scheduler has read a request, cancellation is also linked into waits for instance capacity, so a canceled request does not need an unrelated future capacity event just to be noticed.
+Cancellation can stop a producer waiting to enter the channel. A queued request has a cancellation registration that can complete it without waiting for earlier requests. A per-request state transition arbitrates cancellation against execution: if cancellation wins while waiting, the adapter never receives the input; once execution owns it, only the worker can complete the operation.
+
+## Cancellation and input/response ownership
+
+`RunAsync` completion is the boundary after which a caller can release borrowed request data. It never cancels just the public wait while an adapter still uses that data. During execution the token is supplied to the adapter, which decides whether and how to stop safely.
+
+- An adapter that observes cancellation and throws completes the public task as canceled after its cleanup/finally paths run.
+- An adapter that returns successfully despite late cancellation completes the public task successfully. Its response reaches the caller, who retains responsibility for disposing it if appropriate.
+- The generic runtime does not inspect `TResponse` for disposal interfaces or silently discard successful responses. Adapters clean up their own partial results before throwing.
+- During a recoverable retry, the request returns to the waiting state only after the previous execution has relinquished input. Cancellation can then complete promptly without reexecution.
+
+Adapters must finish using input before returning or throwing; background work retaining a caller buffer after `Execute` completes violates that ownership contract. One executor object is shared across sessions and may be called concurrently, so mutable tensor buffers must be per-request or safely pooled.
 
 ## Least-loaded scheduler
 
@@ -95,6 +106,21 @@ The instance remains unavailable during all recreation failures. Merely waiting 
 
 The first recreation attempt after an ordinary recoverable failure has no artificial delay. Subsequent failures use bounded exponential backoff beginning at 250 ms and capped at 10 seconds.
 
+### Optional replacement policy
+
+`MaximumRecoveryAttempts = 0` and `ClassifyRecoveryFailures = false` preserve unlimited retry of replacement creation. These are the defaults. Set a positive attempt limit to permanently retire a slot after that many unsuccessful replacement creations in one recovery cycle. Initial startup is not counted, and a successful replacement starts a new generation/cycle.
+
+With `ClassifyRecoveryFailures = true`, the configured `IInferenceFailureClassifier` also receives creation exceptions:
+
+| Classification | Creation behavior |
+|---|---|
+| `Fatal` | Permanently fault the slot and wake waiting scheduling decisions. |
+| `MemoryPressure` | Retry with the normal backoff, but wait at least one second before the next create. |
+| `Application` / `RecoverableInstance` | Retry, subject to the configured attempt limit. |
+| Classifier throws | Permanently fault the slot and retain both failures in diagnostics. |
+
+The attempt limit bounds the number of creations, not time spent in an individual `Create`. Factories must cooperate with shutdown cancellation. Other healthy instances continue serving requests. If every slot is permanently faulted, requests receive a fatal unavailable result rather than waiting indefinitely.
+
 ### Concurrent failure severity
 
 More than one request can still be active against the generation that has just entered `Draining`. Their failures are combined by severity rather than by arrival order:
@@ -135,9 +161,15 @@ The runtime can only recover if the process remains alive. An operating-system, 
 
 This is important for a generic runtime: invalid model-specific input should not be conflated with broken ONNX infrastructure.
 
+## Failure-classifier errors
+
+If a custom execution classifier throws, the runtime completes the caller with `OnnxModelExecutionException`, containing an inner `AggregateException` with the original adapter exception and classifier exception. It does not retry that request. The built-in classifier supplies only the fallback instance policy for recognized ONNX/OOM failures. Capacity is returned and worker completion is observed, so the failing extension cannot strand the public request.
+
 ## Fatal failures
 
 `Fatal` removes the affected model instance from service after its active work drains and disposes it without a rebuild loop. Other healthy instances remain eligible.
+
+Per-instance `PermanentlyFaulted` and aggregate `PermanentlyFaultedModelInstanceCount` identify retired capacity separately. The recovering count includes only draining/recovering/retryable-faulted slots that can still be replaced. Disposed instances are excluded from both aggregate counts.
 
 ## Disposal
 
@@ -154,4 +186,4 @@ Disposal follows a deterministic shutdown order:
 9. mark every slot `Disposed`;
 10. dispose scheduler synchronization resources.
 
-Synchronous model execution that ignores cancellation is still awaited. This prevents the runtime from disposing an `InferenceSession` while a native `Run()` call is still using it.
+Synchronous model execution that ignores cancellation is still awaited. This prevents the runtime from disposing an `InferenceSession` while a native `Run()` call is still using it. All concurrent/repeated disposal calls await one shared shutdown task; they observe the same completion or error. Errors thrown by consumer shutdown-token callbacks are reported after cleanup rather than aborting it.
