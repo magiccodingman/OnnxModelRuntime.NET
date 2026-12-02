@@ -89,6 +89,8 @@ Foreign callers can retrieve:
 
 ## What ABI v1 does not mirror
 
+The managed `MaximumRecoveryAttempts` and `ClassifyRecoveryFailures` options are not present in `omr_runtime_options_v1`. Native ABI v1 keeps unlimited retry of replacement-creation failures, including explicit fatal statuses from a create callback. Exposing the managed policy requires a future versioned options extension; existing struct sizes/status values are unchanged. Fatal execution callbacks still retire an instance as documented.
+
 The following managed concepts are intentionally not projected into the generic ABI:
 
 - `TRequest` / `TResponse` generic types;

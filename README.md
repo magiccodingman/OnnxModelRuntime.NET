@@ -155,9 +155,13 @@ The runtime applies its sensible baseline first and then invokes the callback.
 
 ## Queueing and backpressure
 
-Every request enters one **global bounded channel**. `QueueCapacity` is a real backpressure boundary: once the channel is full, producers asynchronously wait for room rather than allowing request objects and associated tensors to accumulate without bound.
+Every request enters one **global bounded channel**. Once it is full, producers asynchronously wait for room. `QueueCapacity` bounds channel contents, not all outstanding callers: waiting producers retain their request objects, and the scheduler may hold one additional request waiting for model capacity. Bound producer concurrency as well when requests own large arrays or tensors.
 
-Cancellation is honored while writing to a full queue, while queued, while waiting for model capacity, and during model execution when the model adapter observes the supplied token.
+Cancellation completes promptly while writing to the channel or waiting to start execution. Once an adapter starts, `RunAsync` waits until `Execute` returns or throws, even if the caller cancels in the meantime. Callers can therefore release borrowed input memory after awaiting `RunAsync` without racing an adapter still using it.
+
+Cancellation during execution is cooperative. If the adapter observes the token and throws, the task is canceled after the adapter unwinds. If it successfully returns a response despite a late cancellation, the task succeeds and delivers that response to its caller. The runtime never silently discards a late result or assumes it owns an arbitrary `IDisposable` / `IAsyncDisposable` response. Adapters must clean up partial results before throwing and must not keep using borrowed input after they return.
+
+The same executor object is shared across sessions and concurrent calls. Keep per-request mutable buffers local or use safe pooling.
 
 A concurrency slot is always released from a `finally` path, so cancellation and execution failures cannot permanently consume instance capacity.
 
@@ -218,7 +222,25 @@ Because multiple calls can still be active against a generation after its first 
 
 Consumers can replace the classifier when a particular model adapter has additional failure semantics.
 
+If a custom classifier itself throws, that request faults with an `OnnxModelExecutionException` whose inner `AggregateException` preserves both errors. It is not transparently retried. The built-in classifier still applies its known ONNX/OOM policy to the instance, and capacity is released normally.
+
 The OOM rule is intentional: if one loaded copy has just failed an allocation, immediately throwing the same request at another loaded copy can turn local memory pressure into cascading failures.
+
+### Optional recovery limits
+
+Replacement creation keeps its previous unlimited retry policy by default. Managed callers can opt in to a limit and creation-failure classification:
+
+```csharp
+var options = new OnnxModelRuntimeOptions
+{
+    MaximumRecoveryAttempts = 3,       // 0 = unlimited; per failed instance generation
+    ClassifyRecoveryFailures = true   // default false
+};
+```
+
+The attempt limit counts replacement creations, not initial startup. Exhaustion permanently faults the slot. With creation classification enabled, `Fatal` also stops replacement attempts; `MemoryPressure` delays the next attempt by at least one second. `Application` and `RecoverableInstance` creation failures continue retrying subject to the limit. A classifier exception during recreation terminates that slot and records both failures. Other healthy slots continue serving work; when all slots are permanently unavailable, pending/new requests fail instead of waiting forever.
+
+These settings do not interrupt a factory that blocks inside `Create`; factories must observe their supplied shutdown token. Native ABI v1 retains its existing options layout and default creation policy; it does not expose the new managed policy knobs.
 
 ## Diagnostics
 
@@ -228,6 +250,7 @@ var info = runtime.GetRuntimeInfo();
 Console.WriteLine($"active: {info.ActiveRequests}");
 Console.WriteLine($"queued: {info.QueuedRequests}/{info.QueueCapacity}");
 Console.WriteLine($"healthy instances: {info.HealthyModelInstanceCount}");
+Console.WriteLine($"permanently faulted instances: {info.PermanentlyFaultedModelInstanceCount}");
 
 foreach (var instance in info.Instances)
 {
@@ -252,9 +275,13 @@ Per-instance diagnostics expose:
 - current recovery attempt;
 - last failure.
 
+`PermanentlyFaulted` distinguishes a retired slot from a retryable creation failure. `RecoveringModelInstanceCount` excludes permanently faulted slots, including while their old requests finish draining. `PermanentlyFaultedModelInstanceCount` counts those retired slots separately and excludes disposed slots.
+
 ## Disposal
 
 `OnnxModelRuntime<TRequest,TResponse>` implements `IAsyncDisposable`. Disposal stops accepting requests, closes/cancels scheduler activity, deterministically completes queued requests, waits for in-flight executions, stops recovery loops, and disposes every model instance/session.
+
+Concurrent or repeated `DisposeAsync` calls await the same shutdown task. Completion means every owned model has drained and cleanup has finished; a later caller does not return early while the first is still working. If a consumer's shutdown-token callback throws, draining/cleanup still runs before the shared disposal task reports that error.
 
 ```csharp
 await runtime.DisposeAsync();
@@ -279,13 +306,13 @@ See [`docs/native-abi.md`](docs/native-abi.md) and [`native/include/onnx_model_r
 
 ABI v1 does not attempt to mirror managed generic types, `InferenceSession`, `SessionOptions`, arbitrary tensor objects, tokenizers, embedding vectors, reranker records, classifiers, or streaming/generative model contracts. Those belong in higher-level native packages where a real stable application-specific C contract can be defined.
 
-For example, a future `OnnxTextEmbeddings.Native` can expose an embedding-specific C API while using this runtime underneath it.
+For example, `OnnxTextEmbeddings.Native` defines an embedding-specific C API while the embedding service uses this runtime underneath it.
 
-## Intended OnnxTextEmbeddings.NET migration
+## OnnxTextEmbeddings.NET integration
 
-This library was extracted so that a later `OnnxTextEmbeddings.NET` refactor can keep its tokenizer, chunker, model cache, vectors, semantic search, database integration, and public embedding APIs unchanged.
+`OnnxTextEmbeddings.NET` now consumes this runtime for session orchestration, while retaining its tokenizer, chunker, model-artifact adapter, vectors, semantic search, database integration, and public embedding APIs.
 
-That project should eventually own only an embedding-specific ONNX adapter responsible for validating expected embedding inputs, constructing tensors, pooling model output, and normalizing vectors. `OnnxModelRuntime.NET` then owns sessions, model copies, queueing, concurrency, scheduling, health, recovery, retries, disposal, and diagnostics.
+Its embedding-specific ONNX adapter validates expected inputs, constructs tensors, pools model output, and normalizes vectors. `OnnxModelRuntime.NET` owns sessions, model copies, queueing, concurrency, scheduling, health, recovery, retries, disposal, and diagnostics.
 
 The option names deliberately map cleanly: `ModelInstanceCount`, `ThreadsPerModel`, `MaximumAutoThreadsPerModel`, `ConcurrentRequestsPerModel`, and `QueueCapacity`.
 
@@ -311,7 +338,7 @@ Merges to `release` use `.github/workflows/publish-nuget.yml`. Package-affecting
 - [`docs/architecture.md`](docs/architecture.md) — ownership boundaries and extension points.
 - [`docs/concurrency-and-recovery.md`](docs/concurrency-and-recovery.md) — queueing, load balancing, failure recovery, and OOM semantics.
 - [`docs/native-abi.md`](docs/native-abi.md) — Native AOT and C ABI v1.
-- [`docs/onnx-text-embeddings-migration.md`](docs/onnx-text-embeddings-migration.md) — intended future extraction path for OnnxTextEmbeddings.NET.
+- [`docs/onnx-text-embeddings-migration.md`](docs/onnx-text-embeddings-migration.md) — current integration and the responsibilities retained by OnnxTextEmbeddings.NET.
 
 ## License
 

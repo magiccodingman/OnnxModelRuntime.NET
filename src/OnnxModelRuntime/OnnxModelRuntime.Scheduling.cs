@@ -15,7 +15,7 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
                 pending = work;
                 if (work.CancellationToken.IsCancellationRequested)
                 {
-                    work.Completion.TrySetCanceled(work.CancellationToken);
+                    work.CompleteCanceled();
                     pending = null;
                     continue;
                 }
@@ -25,14 +25,14 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
                 {
                     if (IsDisposed)
                     {
-                        work.Completion.TrySetException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
+                        work.CompleteException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
                         pending = null;
                         break;
                     }
 
                     if (AllInstancesPermanentlyUnavailable())
                     {
-                        work.Completion.TrySetException(new OnnxModelExecutionException(
+                        work.CompleteException(new OnnxModelExecutionException(
                             "No model instance can accept work because every instance is permanently faulted.",
                             InferenceFailureKind.Fatal,
                             new InvalidOperationException("All model instances are permanently faulted.")));
@@ -47,14 +47,14 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
                     }
                     catch (OperationCanceledException) when (work.CancellationToken.IsCancellationRequested && !shutdownToken.IsCancellationRequested)
                     {
-                        work.Completion.TrySetCanceled(work.CancellationToken);
+                        work.CompleteCanceled();
                         pending = null;
                         break;
                     }
 
                     if (work.CancellationToken.IsCancellationRequested)
                     {
-                        work.Completion.TrySetCanceled(work.CancellationToken);
+                        work.CompleteCanceled();
                         pending = null;
                         break;
                     }
@@ -70,14 +70,14 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
         catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
         {
             if (pending is not null)
-                pending.Completion.TrySetException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
+                pending.CompleteException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
         }
         finally
         {
             while (_channel.Reader.TryRead(out var queued))
             {
                 Interlocked.Decrement(ref _queuedRequests);
-                queued.Completion.TrySetException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
+                queued.CompleteException(new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>)));
             }
         }
     }
@@ -134,7 +134,7 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
     private void StartExecution(ModelInstance instance, WorkItem work)
     {
         var id = Interlocked.Increment(ref _nextWorkId);
-        var task = Task.Run(() => ExecuteWorkAsync(instance, work));
+        var task = Task.Run(() => ExecuteWithCompletionGuardAsync(instance, work));
         _inflight[id] = task;
         _ = ObserveCompletionAsync(id, task);
     }
@@ -145,35 +145,60 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
         finally { _inflight.TryRemove(id, out _); }
     }
 
+    private async Task ExecuteWithCompletionGuardAsync(ModelInstance instance, WorkItem work)
+    {
+        try { await ExecuteWorkAsync(instance, work).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            // Even an unexpected scheduling/policy error must have a public terminal
+            // outcome. The worker has ended, so no adapter can still use this input.
+            work.CompleteException(ex);
+        }
+    }
+
     private async Task ExecuteWorkAsync(ModelInstance instance, WorkItem work)
     {
         var retry = false;
         try
         {
-            if (work.CancellationToken.IsCancellationRequested)
-            {
-                work.Completion.TrySetCanceled(work.CancellationToken);
+            if (!work.TryBeginExecution())
                 return;
-            }
 
             IOnnxModelInstance<TRequest, TResponse> model;
             lock (_gate)
                 model = instance.Model ?? throw new InvalidOperationException("The selected model instance no longer has an executable model.");
 
             var response = model.Execute(work.Request, work.CancellationToken);
-            work.Completion.TrySetResult(response);
+            work.CompleteResult(response);
         }
         catch (OperationCanceledException) when (work.CancellationToken.IsCancellationRequested)
         {
-            work.Completion.TrySetCanceled(work.CancellationToken);
+            work.CompleteCanceled();
         }
         catch (Exception ex)
         {
-            var kind = _failureClassifier.Classify(ex);
+            InferenceFailureKind kind;
+            try
+            {
+                kind = _failureClassifier.Classify(ex);
+            }
+            catch (Exception classifierError)
+            {
+                // Preserve both errors and never transparently retry a request
+                // whose custom policy failed. The built-in classifier still applies
+                // its known ONNX/OOM policy to the instance itself.
+                var fallback = OnnxRuntimeFailureClassifier.Default.Classify(ex);
+                ApplyInstanceFailure(instance, ex, fallback);
+                work.CompleteException(new OnnxModelExecutionException(
+                    "The inference failure classifier threw while handling an execution failure.",
+                    fallback,
+                    new AggregateException("Inference and failure classification both failed.", ex, classifierError)));
+                return;
+            }
             switch (kind)
             {
                 case InferenceFailureKind.Application:
-                    work.Completion.TrySetException(ex);
+                    work.CompleteException(ex);
                     break;
 
                 case InferenceFailureKind.RecoverableInstance:
@@ -181,7 +206,7 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
                     if (work.InfrastructureRetries < 1 && !work.CancellationToken.IsCancellationRequested && !IsDisposed)
                         retry = true;
                     else
-                        work.Completion.TrySetException(new OnnxModelExecutionException(
+                        work.CompleteException(new OnnxModelExecutionException(
                             "ONNX model execution failed after a recoverable model-instance failure.",
                             kind,
                             ex));
@@ -189,7 +214,7 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
 
                 case InferenceFailureKind.MemoryPressure:
                     BeginRecovery(instance, ex, memoryPressure: true);
-                    work.Completion.TrySetException(new OnnxModelExecutionException(
+                    work.CompleteException(new OnnxModelExecutionException(
                         "ONNX model execution encountered memory pressure. The instance is being rebuilt and this request will not be immediately retried on another loaded copy.",
                         kind,
                         ex));
@@ -197,14 +222,14 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
 
                 case InferenceFailureKind.Fatal:
                     BeginPermanentFault(instance, ex);
-                    work.Completion.TrySetException(new OnnxModelExecutionException(
+                    work.CompleteException(new OnnxModelExecutionException(
                         "ONNX model execution encountered a fatal nonrecoverable instance failure.",
                         kind,
                         ex));
                     break;
 
                 default:
-                    work.Completion.TrySetException(ex);
+                    work.CompleteException(ex);
                     break;
             }
         }
@@ -213,23 +238,38 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
             ReleaseReservation(instance);
         }
 
-        if (retry)
+        if (retry && work.PrepareForRetry())
         {
-            var retryWork = work with { InfrastructureRetries = work.InfrastructureRetries + 1 };
             try
             {
-                await EnqueueAsync(retryWork, work.CancellationToken).ConfigureAwait(false);
+                await EnqueueAsync(work, work.CancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (work.CancellationToken.IsCancellationRequested)
             {
-                work.Completion.TrySetCanceled(work.CancellationToken);
+                work.CompleteCanceled();
             }
             catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException)
             {
-                work.Completion.TrySetException(new ObjectDisposedException(
+                work.CompleteException(new ObjectDisposedException(
                     nameof(OnnxModelRuntime<TRequest, TResponse>),
                     $"The recoverable inference retry could not be queued: {ex.Message}"));
             }
+        }
+    }
+
+    private void ApplyInstanceFailure(ModelInstance instance, Exception exception, InferenceFailureKind kind)
+    {
+        switch (kind)
+        {
+            case InferenceFailureKind.RecoverableInstance:
+                BeginRecovery(instance, exception, memoryPressure: false);
+                break;
+            case InferenceFailureKind.MemoryPressure:
+                BeginRecovery(instance, exception, memoryPressure: true);
+                break;
+            case InferenceFailureKind.Fatal:
+                BeginPermanentFault(instance, exception);
+                break;
         }
     }
 
