@@ -18,7 +18,11 @@ public sealed record ModelInstanceRuntimeInfo(
     int Generation,
     int TotalRecoveries,
     int RecoveryAttempts,
-    string? LastFailure);
+    string? LastFailure)
+{
+    /// <summary>True when this slot has no replacement attempt scheduled, including while it drains.</summary>
+    public bool PermanentlyFaulted { get; init; }
+}
 
 public sealed record OnnxModelRuntimeInfo(
     int ModelInstanceCount,
@@ -32,4 +36,6 @@ public sealed record OnnxModelRuntimeInfo(
     IReadOnlyList<ModelInstanceRuntimeInfo> Instances)
 {
     public int TotalConcurrentRequests => ModelInstanceCount * ConcurrentRequestsPerModel;
+    public int PermanentlyFaultedModelInstanceCount => Instances.Count(instance =>
+        instance.PermanentlyFaulted && instance.Health != ModelInstanceHealth.Disposed);
 }

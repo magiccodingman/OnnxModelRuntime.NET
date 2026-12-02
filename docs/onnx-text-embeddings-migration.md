@@ -1,10 +1,10 @@
-# Intended OnnxTextEmbeddings.NET migration
+# OnnxTextEmbeddings.NET integration boundary
 
-This repository does **not** refactor `OnnxTextEmbeddings.NET`. It is designed so that a later change can remove the embedding project's custom worker pool without disturbing the rest of its architecture.
+`OnnxTextEmbeddings.NET` now uses this package for runtime/session orchestration. This document records the extraction boundary and option mapping, including the earlier architecture for context. Embedding-specific tokenizer, model interpretation and vector/search behavior stay in the consumer.
 
 ## Before
 
-The current embedding worker/session layer combines:
+The earlier embedding worker/session layer combined:
 
 ```text
 InferenceWorkerPool
@@ -23,7 +23,7 @@ The first six responsibilities are reusable. The final four are model-specific.
 
 ## After
 
-The embedding project can provide an adapter conceptually like:
+The embedding project provides an adapter conceptually like:
 
 ```csharp
 internal sealed class EmbeddingOnnxModelExecutor
@@ -43,7 +43,7 @@ internal sealed class EmbeddingOnnxModelExecutor
 }
 ```
 
-Then it can construct:
+It constructs a runtime in this shape:
 
 ```csharp
 new OnnxModelRuntime<TokenizedModelInput, float[]>(
@@ -66,9 +66,9 @@ The existing embedding inference controls map directly:
 
 Automatic thread and concurrency behavior intentionally stays familiar.
 
-## What should not move
+## What stays in the consumer
 
-The migration should **not** move any of these into this package:
+The integration keeps these responsibilities out of this package:
 
 - `TokenizedModelInput` as a shared runtime type;
 - `EmbeddingDimensions` as a runtime concept;

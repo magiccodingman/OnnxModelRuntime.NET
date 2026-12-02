@@ -105,6 +105,7 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
         }
 
         var attempt = 0;
+        var creationMemoryPressure = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             attempt++;
@@ -115,6 +116,8 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
             }
 
             var delay = GetRecoveryDelay(attempt, memoryPressure);
+            if (creationMemoryPressure && delay < TimeSpan.FromSeconds(1))
+                delay = TimeSpan.FromSeconds(1);
             if (delay > TimeSpan.Zero)
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
 
@@ -130,22 +133,28 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
                         cancellationToken),
                     cancellationToken).ConfigureAwait(false);
 
+                var discardFresh = false;
                 lock (_gate)
                 {
                     if (IsDisposed)
+                        discardFresh = true;
+                    else
                     {
-                        TryDispose(fresh);
-                        return;
+                        instance.Model = fresh;
+                        instance.Health = ModelInstanceHealth.Healthy;
+                        instance.PermanentlyFaulted = false;
+                        instance.MemoryPressureRecovery = false;
+                        instance.Generation = generation;
+                        instance.TotalRecoveries++;
+                        instance.RecoveryAttempts = 0;
+                        instance.LastFailure = null;
+                        instance.Drained = null;
                     }
-                    instance.Model = fresh;
-                    instance.Health = ModelInstanceHealth.Healthy;
-                    instance.PermanentlyFaulted = false;
-                    instance.MemoryPressureRecovery = false;
-                    instance.Generation = generation;
-                    instance.TotalRecoveries++;
-                    instance.RecoveryAttempts = 0;
-                    instance.LastFailure = null;
-                    instance.Drained = null;
+                }
+                if (discardFresh)
+                {
+                    TryDispose(fresh);
+                    return;
                 }
 
                 SignalCapacityChanged();
@@ -157,10 +166,36 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
             }
             catch (Exception ex)
             {
+                var failure = ex;
+                var attemptsExhausted = _maximumRecoveryAttempts > 0 && attempt >= _maximumRecoveryAttempts;
+                var terminal = attemptsExhausted;
+                if (_classifyRecoveryFailures)
+                {
+                    try
+                    {
+                        var kind = _failureClassifier.Classify(ex);
+                        creationMemoryPressure = kind == InferenceFailureKind.MemoryPressure;
+                        terminal |= kind == InferenceFailureKind.Fatal;
+                    }
+                    catch (Exception classifierError)
+                    {
+                        failure = new AggregateException("Model recreation and failure classification both failed.", ex, classifierError);
+                        terminal = true;
+                    }
+                }
+
                 lock (_gate)
                 {
                     instance.Health = ModelInstanceHealth.Faulted;
-                    instance.LastFailure = ex.GetBaseException().Message;
+                    instance.PermanentlyFaulted = terminal;
+                    instance.LastFailure = attemptsExhausted
+                        ? $"Model recovery stopped after {attempt} replacement attempt(s). {failure.GetBaseException().Message}"
+                        : failure.GetBaseException().Message;
+                }
+                if (terminal)
+                {
+                    SignalCapacityChanged();
+                    return;
                 }
             }
         }
@@ -215,17 +250,44 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
             throw new ObjectDisposedException(nameof(OnnxModelRuntime<TRequest, TResponse>));
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Stops admission and drains owned work/resources. Every caller awaits the same shutdown.</summary>
+    public ValueTask DisposeAsync()
     {
+        TaskCompletionSource<bool> completion;
         lock (_gate)
         {
-            if (_disposeStarted != 0)
-                return;
+            if (_disposeTask is not null)
+                return new ValueTask(_disposeTask);
+            completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
             Volatile.Write(ref _disposeStarted, 1);
             _channel.Writer.TryComplete();
         }
 
-        _shutdown.Cancel();
+        // Publish the shared task before cancellation or any consumer cleanup code
+        // can run. Do not invoke those callbacks under the scheduler's gate.
+        _ = CompleteDisposalAsync(completion);
+        return new ValueTask(completion.Task);
+    }
+
+    private async Task CompleteDisposalAsync(TaskCompletionSource<bool> completion)
+    {
+        try
+        {
+            await DisposeCoreAsync().ConfigureAwait(false);
+            completion.TrySetResult(true);
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Exception? cancellationError = null;
+        try { _shutdown.Cancel(); }
+        catch (Exception ex) { cancellationError = ex; }
         SignalCapacityChanged();
 
         try { await _scheduler.ConfigureAwait(false); }
@@ -248,18 +310,23 @@ public sealed partial class OnnxModelRuntime<TRequest, TResponse>
             catch { }
         }
 
+        IOnnxModelInstance<TRequest, TResponse>?[] remainingModels;
         lock (_gate)
         {
+            remainingModels = _instances.Select(instance => instance.Model).ToArray();
             foreach (var instance in _instances)
             {
-                TryDispose(instance.Model);
                 instance.Model = null;
                 instance.Health = ModelInstanceHealth.Disposed;
                 instance.ActiveRequests = 0;
             }
         }
+        foreach (var model in remainingModels)
+            TryDispose(model);
 
         _capacitySignal.Dispose();
         _shutdown.Dispose();
+        if (cancellationError is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cancellationError).Throw();
     }
 }

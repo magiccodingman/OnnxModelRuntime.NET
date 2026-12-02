@@ -10,6 +10,12 @@ public enum InferenceFailureKind
     Fatal = 3
 }
 
+/// <summary>Classifies adapter failures. Implementations can be called concurrently.</summary>
+/// <remarks>
+/// If classification throws, the runtime faults that request with both the adapter and classifier exceptions
+/// in an AggregateException inside OnnxModelExecutionException. The request is not retried. The built-in
+/// classifier supplies only the fallback instance-recovery policy for known ONNX and memory failures.
+/// </remarks>
 public interface IInferenceFailureClassifier
 {
     InferenceFailureKind Classify(Exception exception);
